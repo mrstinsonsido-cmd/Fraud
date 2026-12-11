@@ -2460,6 +2460,7 @@
                     if (best) {
                         showToast("Mise à jour à partir de « " + best.name + " » (dossier Feedback).", "success");
                         await exportMergeIntoExistingExcel(best);
+                        folderMarkFeedbackRead(best.name);
                         return;
                     }
                 }
@@ -3638,7 +3639,7 @@
         // Le navigateur ne garde que le « raccourci » vers le dossier (jamais les commandes).
         // Lecture seule : le HTML ne modifie et ne supprime jamais vos fichiers.
         // =====================================================================
-        const folderState = { active: false, handle: null, name: "", status: "none", files: 0, orders: 0, fleetFiles: 0, lastRead: "" };
+        const folderState = { active: false, handle: null, name: "", status: "none", files: 0, orders: 0, fleetFiles: 0, lastRead: "", lastReadFull: "", details: [] };
         const FOLDER_HANDLE_DB = "FraudFolderHandleDB";
 
         // --- mémorisation du dossier choisi (seulement le raccourci) ---
@@ -3784,10 +3785,11 @@
             panel.id = "folderPanel";
             panel.className = "fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 hidden";
             panel.innerHTML =
-                '<div class="bg-white rounded-2xl shadow-2xl w-full max-w-md p-5 space-y-4">' +
+                '<div class="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-5 space-y-4">' +
                 '<div class="flex items-center justify-between"><h3 class="text-base font-extrabold text-slate-800">📁 Dossier de commandes</h3>' +
                 '<button type="button" id="folderPanelClose" class="text-slate-400 hover:text-slate-700 text-xl leading-none cursor-pointer">×</button></div>' +
                 '<div id="folderPanelState" class="text-sm text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3"></div>' +
+                '<div id="folderPanelFiles" class="hidden max-h-72 overflow-y-auto space-y-1.5 border border-slate-200 rounded-lg p-2 bg-white"></div>' +
                 '<div class="text-xs text-slate-500 space-y-1">' +
                 '<p>Mettez vos fiches <b>.xlsx / .xls / .csv</b> dans un dossier de votre PC (les sous-dossiers sont lus aussi). Il n\'y a pas de limite de fichiers ni de lignes.</p>' +
                 '<p>Un sous-dossier nommé <b>Flotte</b> peut contenir la liste des livreurs de la flotte (A = nom, B = numéro, C = région).</p>' +
@@ -3823,6 +3825,78 @@
             folderEl("folderBtnDisconnect").addEventListener("click", folderDisconnect);
             folderEl("folderBannerBtn").addEventListener("click", folderAuthorize);
         }
+
+        // --- détail de chaque fiche du dossier : vert = lue, avec date de modification du fichier et date d'actualisation ---
+        function folderFmtDT(ms) {
+            if (!ms) return "—";
+            const d = new Date(ms);
+            return d.toLocaleDateString("fr-FR") + " à " + d.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+        }
+        async function folderMakeDetail(f, kind) {
+            const det = { path: f.path, name: f.name, kind: kind, ok: null, rows: 0, modified: 0, readAt: 0, error: "", flag: "" };
+            try { det.modified = (await f.handle.getFile()).lastModified; } catch (e) { /* date indisponible */ }
+            return det;
+        }
+        function folderFlagChanges(details) {   // « Nouveau » / « Modifié » par rapport à la dernière actualisation
+            const KEY = "fraudFolderSeen_v1";
+            let prev = {};
+            try { prev = JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (e) { prev = {}; }
+            const has = Object.keys(prev).length > 0, next = {};
+            details.forEach(d => {
+                if (has) {
+                    if (prev[d.path] === undefined) d.flag = "Nouveau";
+                    else if (prev[d.path] !== d.modified) d.flag = "Modifié";
+                }
+                next[d.path] = d.modified;
+            });
+            try { localStorage.setItem(KEY, JSON.stringify(next)); } catch (e) { /* stockage indisponible */ }
+        }
+        function folderMarkFeedbackRead(name) {
+            const d = (folderState.details || []).find(x => x.kind === "feedback" && x.name === name);
+            if (d) { d.ok = true; d.readAt = Date.now(); }
+            folderRenderFiles();
+        }
+        function folderRenderFiles() {
+            const box = folderEl("folderPanelFiles");
+            if (!box) return;
+            const st = folderState, list = st.details || [];
+            box.textContent = "";
+            if (!st.active || list.length === 0) { box.classList.add("hidden"); return; }
+            box.classList.remove("hidden");
+            const isGreen = d => d.ok === true && (d.rows > 0 || d.kind === "feedback");
+            const nGreen = list.filter(isGreen).length;
+            const nRed = list.filter(d => d.ok === false).length;
+            const head = document.createElement("div");
+            head.className = "text-xs font-bold text-slate-700 px-1 pb-1";
+            head.textContent = "Détail des fiches : " + nGreen + " lue(s) en vert" + (nRed ? ", " + nRed + " illisible(s) en rouge" : "")
+                + (st.lastReadFull ? " — actualisé le " + st.lastReadFull : "");
+            box.appendChild(head);
+            const kindLabel = { commandes: "Commandes", flotte: "Flotte", feedback: "Feedback" };
+            list.forEach(d => {
+                let cls, dot, info;
+                if (d.ok === false)                          { cls = "bg-rose-50 border-rose-200 text-rose-800"; dot = "🔴"; info = "Illisible" + (d.error ? " : " + d.error : ""); }
+                else if (d.kind === "feedback" && d.ok !== true) { cls = "bg-sky-50 border-sky-200 text-sky-800"; dot = "🔵"; info = "Prêt — lu quand tu cliques sur « Mettre à jour un XLSX »"; }
+                else if (d.ok === true && d.rows > 0)        { cls = "bg-emerald-50 border-emerald-200 text-emerald-800"; dot = "🟢"; info = d.kind === "feedback" ? "Lu pour la mise à jour" : (d.rows.toLocaleString("fr-FR") + (d.kind === "flotte" ? " livreur(s)" : " commande(s)")); }
+                else if (d.ok === true)                      { cls = "bg-amber-50 border-amber-200 text-amber-800"; dot = "🟠"; info = d.kind === "feedback" ? "Lu pour la mise à jour" : "Lu, mais aucune ligne reconnue (colonnes ?)"; }
+                else                                         { cls = "bg-slate-50 border-slate-200 text-slate-600"; dot = "⚪"; info = "Non lu"; }
+                const row = document.createElement("div");
+                row.className = "flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-xs " + cls;
+                const dotEl = document.createElement("span"); dotEl.textContent = dot;
+                const mid = document.createElement("div"); mid.className = "flex-1 min-w-0";
+                const nm = document.createElement("div"); nm.className = "font-semibold break-all"; nm.textContent = d.path;
+                const sub = document.createElement("div"); sub.className = "opacity-90";
+                sub.textContent = (kindLabel[d.kind] || d.kind) + " · " + info + " · Modifié le " + folderFmtDT(d.modified) + (d.readAt ? " · Lu le " + folderFmtDT(d.readAt) : "");
+                mid.appendChild(nm); mid.appendChild(sub);
+                row.appendChild(dotEl); row.appendChild(mid);
+                if (d.flag) {
+                    const b = document.createElement("span");
+                    b.className = "shrink-0 px-1.5 py-0.5 rounded-full text-[10px] font-extrabold " + (d.flag === "Nouveau" ? "bg-emerald-600 text-white" : "bg-amber-500 text-white");
+                    b.textContent = d.flag;
+                    row.appendChild(b);
+                }
+                box.appendChild(row);
+            });
+        }
         function folderRenderPanel() {
             const st = folderState, box = folderEl("folderPanelState");
             if (!box) return;
@@ -3832,8 +3906,9 @@
             else if (st.status === "auth") txt = "🟠 Dossier « " + st.name + " » : autorisation nécessaire (cliquez sur « Actualiser maintenant »).";
             else if (st.status === "busy") txt = "⏳ Lecture du dossier « " + st.name + " » en cours…";
             else if (st.status === "error") txt = "🔴 Impossible de lire le dossier « " + st.name + " ». Choisissez-le à nouveau.";
-            else txt = "🟢 Connecté au dossier « " + st.name + " » : " + n(st.files) + " fichier(s) lu(s), " + n(st.orders) + " commandes" + (st.fleetFiles ? ", " + n(st.fleetFiles) + " fichier(s) flotte" : "") + (st.lastRead ? ". Dernière lecture : " + st.lastRead : ".");
+            else txt = "🟢 Connecté au dossier « " + st.name + " » : " + n(st.files) + " fichier(s) lu(s), " + n(st.orders) + " commandes" + (st.fleetFiles ? ", " + n(st.fleetFiles) + " fichier(s) flotte" : "") + (st.lastRead ? ". Dernière actualisation : " + (st.lastReadFull || st.lastRead) : ".");
             box.textContent = txt;
+            folderRenderFiles();
             folderEl("folderBtnChoose").textContent = st.active ? "Changer de dossier" : "Choisir mon dossier";
             folderEl("folderBtnRefresh").classList.toggle("hidden", !st.active);
             folderEl("folderBtnDisconnect").classList.toggle("hidden", !st.active);
@@ -3886,11 +3961,13 @@
                 const total = list.orders.length + list.fleet.length;
                 let done = 0;
                 const bad = [];
+                const details = [];
                 const byId = new Map();
                 let okFiles = 0, skippedSheets = 0;
 
                 for (const f of list.orders) {
                     folderProgress("Lecture " + (done + 1) + "/" + total + " : " + f.path, (done / total) * 100);
+                    const det = await folderMakeDetail(f, "commandes"); details.push(det);
                     try {
                         const sheets = await folderParse(f.handle, f.name, "objects");
                         for (const sh of sheets) {
@@ -3898,11 +3975,13 @@
                             const built = buildOrdersFromRows(sh.rows);
                             if (!built.headerMap.driverName && !built.headerMap.orderId) { skippedSheets++; continue; }
                             for (const o of built.orders) byId.set(o.order_id, o);
+                            det.rows += built.orders.length;
                         }
-                        okFiles++;
+                        okFiles++; det.ok = true; det.readAt = Date.now();
                     } catch (e) {
                         console.error(f.path, e);
                         bad.push(f.path);
+                        det.ok = false; det.readAt = Date.now(); det.error = String((e && e.message) || e).slice(0, 120);
                     }
                     done++;
                     await folderYield();
@@ -3913,6 +3992,7 @@
                     newFleet = {};
                     for (const f of list.fleet) {
                         folderProgress("Lecture " + (done + 1) + "/" + total + " : " + f.path, (done / total) * 100);
+                        const det = await folderMakeDetail(f, "flotte"); details.push(det);
                         try {
                             const sheets = await folderParse(f.handle, f.name, "matrix");
                             for (const sh of sheets) {
@@ -3921,13 +4001,14 @@
                                     const key = sanitizeAlgerianPhone(String(r[1] === undefined ? "" : r[1]).trim());
                                     const region = String(r[2] === undefined ? "" : r[2]).trim();
                                     if (!/^\d{8,10}$/.test(key)) continue;
-                                    newFleet[key] = { key: key, name: name, phone: key, region: region };
+                                    newFleet[key] = { key: key, name: name, phone: key, region: region }; det.rows++;
                                 }
                             }
-                            fleetOk++;
+                            fleetOk++; det.ok = true; det.readAt = Date.now();
                         } catch (e) {
                             console.error(f.path, e);
                             bad.push(f.path);
+                            det.ok = false; det.readAt = Date.now(); det.error = String((e && e.message) || e).slice(0, 120);
                         }
                         done++;
                         await folderYield();
@@ -3940,6 +4021,10 @@
                 folderState.fleetFiles = fleetOk;
                 folderState.orders = memoryFallbackStore.length;
                 folderState.lastRead = new Date().toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+                for (const f of (list.feedback || [])) details.push(await folderMakeDetail(f, "feedback"));
+                folderFlagChanges(details);
+                folderState.details = details;
+                folderState.lastReadFull = new Date().toLocaleDateString("fr-FR") + " à " + new Date().toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
                 folderProgress("Calcul du tableau de bord…", 100);
                 await folderYield();
                 await refreshDashboard();
@@ -3996,6 +4081,7 @@
             await folderIdbSet(null);
             folderState.active = false; folderState.handle = null; folderState.name = "";
             folderState.files = 0; folderState.orders = 0; folderState.fleetFiles = 0;
+            folderState.details = []; folderState.lastReadFull = "";
             memoryFallbackStore = [];
             isIndexedDBAvailable = !!dbInstance;
             folderShowBanner(false);
