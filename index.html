@@ -2331,7 +2331,44 @@
 
         // ===== MISE À JOUR D'UN XLSX EXISTANT (garde les feedbacks + Validé, ajoute les nouveaux retours) =====
         function mergeDrvKey(name, phone) {
-            return String(name || "").trim().toLowerCase() + "|" + String(phone || "").replace(/\D/g, "").slice(-9);
+            let n = String(name || "").trim().toLowerCase();
+            if (n === "-") n = "";
+            return n + "|" + String(phone || "").replace(/\D/g, "").slice(-9);
+        }
+        function mergeIsAnon(name, phone) { return mergeDrvKey(name, phone) === "|"; }
+        function mergeEntryKey(e) {   // clé stable d'un bloc livreur (anonyme = identifié par sa première commande)
+            const d = e.driver;
+            return mergeIsAnon(d.driverName, d.driverPhone) ? "anon|" + String((e.orders[0] && e.orders[0].orderId) || "") : mergeDrvKey(d.driverName, d.driverPhone);
+        }
+        // Ce qui a changé dans le fichier renvoyé par l'équipe depuis la synchro précédente (état de référence caché « _etat »)
+        function computeActivity(existing) {
+            const prev = existing._prev || { exists: false };
+            const res = { baseline: !prev.exists, since: prev.sync || "", rows: new Map() };
+            existing.forEach((dm, city) => {
+                const r = { vAdd: 0, vRem: 0, fbAdd: 0, fbMod: 0, act: 0, total: 0 };
+                dm.forEach(od => {
+                    od.orders.forEach(o => {
+                        const p = prev.orders ? prev.orders.get(city + "|" + od.key + "|" + String(o.orderId)) : undefined;
+                        if (p === undefined) return;
+                        const cur = o._valid === "☑";
+                        if (p !== "☑" && cur) r.vAdd++; else if (p === "☑" && !cur) r.vRem++;
+                    });
+                    const fk = city + "|" + od.key;
+                    const pf = prev.fb ? prev.fb.get(fk) : undefined;
+                    if (pf !== undefined) {
+                        const p0 = pf.trim(), c0 = String(od.feedback || "").trim();
+                        if (!p0 && c0) r.fbAdd++; else if (p0 !== c0) r.fbMod++;
+                    }
+                    const pa = prev.act ? prev.act.get(fk) : undefined, ac = existing._actions ? existing._actions.get(fk) : undefined;
+                    if (pa !== undefined && ac) {
+                        const parts = pa.split("\u0001");
+                        if ((parts[0] || "").trim() !== ac.action.trim() || (parts[1] || "").trim() !== ac.suivi.trim()) r.act++;
+                    }
+                });
+                r.total = r.vAdd + r.vRem + r.fbAdd + r.fbMod + r.act;
+                res.rows.set(city, r);
+            });
+            return res;
         }
         async function parseExistingExcel(buf) {
             const wb = new ExcelJS.Workbook();
@@ -2349,7 +2386,42 @@
             };
             const cities = new Map();
             const actions = new Map();
+            const prev = { exists: false, sync: "", orders: new Map(), fb: new Map(), act: new Map() };
+            const journal = [], sup = new Map();
             wb.eachSheet(ws => {
+                if (ws.name === "_etat") {
+                    prev.exists = true;
+                    for (let r = 2; r <= ws.rowCount; r++) {
+                        const t = String(cv(ws.getCell(r, 1))), c2 = String(cv(ws.getCell(r, 2))), k = String(cv(ws.getCell(r, 3)));
+                        const v1 = cv(ws.getCell(r, 4)), v2 = cv(ws.getCell(r, 5));
+                        if (t === "M" && k === "sync") prev.sync = String(v1);
+                        else if (t === "O") prev.orders.set(c2 + "|" + k, String(v1));
+                        else if (t === "F") prev.fb.set(c2 + "|" + k, String(v1 || ""));
+                        else if (t === "A") prev.act.set(c2 + "|" + k, String(v1 || "") + "\u0001" + String(v2 || ""));
+                    }
+                    return;
+                }
+                if (/^Journal/i.test(ws.name)) {
+                    let started = false;
+                    for (let r = 1; r <= ws.rowCount; r++) {
+                        const a = String(cv(ws.getCell(r, 1))).trim();
+                        if (a === "Date synchro") { started = true; continue; }
+                        if (!started || !a || a.startsWith("Aucune synchro")) continue;
+                        const row = [];
+                        for (let c = 1; c <= 11; c++) row.push(cv(ws.getCell(r, c)));
+                        journal.push(row);
+                    }
+                    return;
+                }
+                if (ws.name === "Résumé") {
+                    let hr = 0, sc = 0;
+                    for (let r = 1; r <= 6; r++) for (let c = 1; c <= ws.columnCount; c++) { if (String(cv(ws.getCell(r, c))).trim().startsWith("Superviseur")) { hr = r; sc = c; } }
+                    if (hr) for (let r = hr + 1; r <= ws.rowCount; r++) {
+                        const cty = String(cv(ws.getCell(r, 1))).trim(), nm = String(cv(ws.getCell(r, sc)) || "").trim();
+                        if (cty && cty !== "TOTAL" && nm) sup.set(cty, nm);
+                    }
+                    return;
+                }
                 if (/^Suspects/i.test(ws.name)) {   // actions prises / suivi saisis dans l'onglet « Suspects & actions »
                     let hm = null;
                     for (let r = 3; r <= ws.rowCount; r++) {
@@ -2382,7 +2454,8 @@
                     }
                     const mm = as.match(/^(.*?)\s+\|\s+Tél\s*:\s*(.*?)\s+\|\s+Région\s*:\s*(.*)$/);
                     if (mm) {
-                        cur = { key: mergeDrvKey(mm[1], mm[2]), name: mm[1].trim(), phone: mm[2].trim(), region: mm[3].trim(), orders: [], feedback: "", stats: "" };
+                        const anon = mergeIsAnon(mm[1], mm[2]);
+                        cur = { key: anon ? "anon@" + r : mergeDrvKey(mm[1], mm[2]), anon: anon, keyed: false, name: mm[1].trim(), phone: mm[2].trim(), region: mm[3].trim(), orders: [], feedback: "", stats: "" };
                         drivers.set(cur.key, cur);
                         inOrders = false;
                         continue;
@@ -2396,6 +2469,7 @@
                         const vKey = Object.keys(colMap).find(k => k.startsWith("Validé"));
                         const orderId = String(g("Order ID") || "").trim();
                         if (!orderId) continue;
+                        if (cur.anon && !cur.keyed) { drivers.delete(cur.key); let ak = "anon|" + orderId; while (drivers.has(ak)) ak += "#"; cur.key = ak; cur.keyed = true; drivers.set(cur.key, cur); }
                         const repTxt = String(g("Répétition") || "-");
                         const mR = repTxt.match(/×\s*(\d+)/), mT = repTxt.match(/(\d+)\s*cmds/);
                         const dist = g("Distance");
@@ -2411,7 +2485,7 @@
                 }
                 cities.set(city, drivers);
             });
-            cities._actions = actions;
+            cities._actions = actions; cities._prev = prev; cities._journal = journal; cities._supervisors = sup;
             return cities;
         }
         function mergeExistingIntoByCity(byCity, existing) {
@@ -2421,8 +2495,15 @@
             existing.forEach((dm, city) => {
                 if (!byCity.has(city)) byCity.set(city, []);
                 const entries = byCity.get(city);
+                const ordered = [], seenSet = new Set();
                 dm.forEach(od => {
-                    let e = entries.find(x => mergeDrvKey(x.driver.driverName, x.driver.driverPhone) === od.key);
+                    let e;
+                    if (od.anon) {
+                        const ids = new Set(od.orders.map(o => String(o.orderId)));
+                        e = entries.find(x => !seenSet.has(x) && mergeIsAnon(x.driver.driverName, x.driver.driverPhone) && x.orders.some(o => ids.has(String(o.orderId))));
+                    } else {
+                        e = entries.find(x => mergeDrvKey(x.driver.driverName, x.driver.driverPhone) === od.key);
+                    }
                     if (!e) {
                         const mp = od.stats.match(/%\s*sur total order\s*:\s*([\d.,]+)\s*%/);
                         e = { driver: {
@@ -2441,7 +2522,10 @@
                         if (c) { c._valid = oo._valid; c._new = false; } else { e.orders.push(oo); }
                     });
                     e.orders.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+                    ordered.push(e); seenSet.add(e);
                 });
+                entries.forEach(x => { if (!seenSet.has(x)) ordered.push(x); });
+                byCity.set(city, ordered);
             });
         }
         // Prend automatiquement le XLSX de feedback le plus récent du dossier connecté (sous-dossier « Feedback »), sinon demande le fichier
@@ -2538,11 +2622,58 @@
                     Object.keys(noReturnByCity).forEach(k => delete noReturnByCity[k]);
                 }
 
+                // doublons : une commande sur un livreur SANS nom/téléphone qui existe déjà ailleurs (même ville) est retirée.
+                // (la même commande sur deux livreurs nommés est conservée : c'est une information à surveiller)
+                let nDupRemoved = 0;
+                byCity.forEach((entries, city) => {
+                    const isAnonE = e => mergeIsAnon(e.driver.driverName, e.driver.driverPhone);
+                    const named = new Map(), anonSeen = new Map();
+                    entries.forEach(e => { if (!isAnonE(e)) e.orders.forEach(o => named.set(String(o.orderId), o)); });
+                    entries.forEach(e => {
+                        if (!isAnonE(e)) return;
+                        e.orders = e.orders.filter(o => {
+                            const id = String(o.orderId), t = named.get(id) || anonSeen.get(id);
+                            if (t) { if (o._valid === "☑") t._valid = "☑"; nDupRemoved++; return false; }
+                            anonSeen.set(id, o);
+                            return true;
+                        });
+                    });
+                    byCity.set(city, entries.filter(e => e.orders.length > 0));
+                });
+                Array.from(byCity.keys()).forEach(c => { if (byCity.get(c).length === 0) byCity.delete(c); });
+
                 if (byCity.size === 0) {
                     showToast(hasDays ? `Aucun retour sur ${daysLabel} avec les filtres actuels` + (minDay ? ` (retours disponibles du ${dayKeyToFR(minDay)} au ${dayKeyToFR(maxDay)}).` : ".") : "Aucun retour à exporter avec les filtres actuels.", "warning");
                     return;
                 }
                 const cityNames = Array.from(byCity.keys()).sort((a, b) => a.localeCompare(b, "fr"));
+
+                // ---------- Journal d'activité : ce que chaque ville a fait depuis la synchro précédente ----------
+                const syncNow = new Date();
+                const fmtDT = dt => dt.toLocaleDateString("fr-FR") + " " + dt.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+                const syncTxt = fmtDT(syncNow);
+                const supOf = c => (existing && existing._supervisors && existing._supervisors.get(c)) || "";
+                let activity = null;
+                const journalNew = [], lastActByCity = new Map();
+                if (!personal && existing) {
+                    activity = computeActivity(existing);
+                    const sinceTxt = activity.since ? fmtDT(new Date(activity.since)) : "—";
+                    if (activity.baseline) {
+                        journalNew.push([syncTxt, "—", "(toutes les villes)", "", "", "", "", "", "", "", "Référence créée : le suivi d'activité démarre à la prochaine synchronisation."]);
+                    } else {
+                        cityNames.forEach(c => {
+                            const r = activity.rows.get(c);
+                            if (!r) return;
+                            journalNew.push([syncTxt, sinceTxt, c, supOf(c), r.vAdd, r.vRem, r.fbAdd, r.fbMod, r.act, r.total, r.total === 0 ? "Aucune activité détectée" : ""]);
+                        });
+                    }
+                }
+                const allJournal = journalNew.concat((!personal && existing && existing._journal) ? existing._journal : []);
+                const parseFrDT = str => { const m = String(str).match(/^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})/); return m ? new Date(+m[3], +m[2] - 1, +m[1], +m[4], +m[5]).getTime() : 0; };
+                allJournal.forEach(row => {
+                    const t = parseFrDT(row[0]), tot = Number(row[9]) || 0, cty = String(row[2] || "");
+                    if (tot > 0 && t > (lastActByCity.get(cty) || 0)) lastActByCity.set(cty, t);
+                });
 
                 // ---------- Styles ----------
                 const fill = argb => ({ type: "pattern", pattern: "solid", fgColor: { argb } });
@@ -2576,9 +2707,10 @@
                 wb.creator = personal ? "Export personnel" : "Export retours livreurs";
                 wb.created = new Date();
 
-                const usedNames = new Set(["résumé", "suspects & actions"]);
+                const usedNames = new Set(["résumé", "suspects & actions", "journal d'activité", "_etat"]);
                 const wsSum = cityNames.length > 1 ? wb.addWorksheet("Résumé", { properties: { tabColor: { argb: C.dark } } }) : null;
                 const wsSus = wb.addWorksheet("Suspects & actions", { properties: { tabColor: { argb: C.redStrong } } });
+                const wsJour = personal ? null : wb.addWorksheet("Journal d'activité", { properties: { tabColor: { argb: "FF7C3AED" } } });
                 const summaryRows = [];
 
                 const mergedRow = (ws, rowNum, text, opts) => {
@@ -2932,11 +3064,61 @@
                     }
                 }
 
+                // ---------- Onglet « Journal d'activité » ----------
+                if (wsJour) {
+                    const NJ = 11;
+                    wsJour.columns = [{ width: 18 }, { width: 18 }, { width: 20 }, { width: 24 }, { width: 14 }, { width: 14 }, { width: 14 }, { width: 14 }, { width: 16 }, { width: 14 }, { width: 50 }];
+                    wsJour.views = [{ state: "frozen", ySplit: 3 }];
+                    wsJour.mergeCells(1, 1, 1, NJ);
+                    const j1 = wsJour.getCell(1, 1);
+                    j1.value = "JOURNAL D'ACTIVITÉ DES SUPERVISEURS — changements détectés à chaque synchronisation";
+                    j1.fill = fill("FF7C3AED"); j1.font = { bold: true, size: 14, color: { argb: C.white } };
+                    j1.alignment = { vertical: "middle", horizontal: "left", indent: 1 };
+                    wsJour.getRow(1).height = 32;
+                    wsJour.mergeCells(2, 1, 2, NJ);
+                    const j2 = wsJour.getCell(2, 1);
+                    j2.value = "Chaque ligne = ce qui a changé dans l'onglet d'une ville entre deux synchronisations (retours cochés ☑, feedbacks écrits ou modifiés, actions). Total 0 (rouge) = aucune activité. Le journal identifie la ville, donc son superviseur ; pour la personne exacte sur une cellule, utiliser « Afficher l'historique des modifications » dans Google Sheets.";
+                    j2.fill = fill(C.slate1); j2.font = { bold: true, size: 9, color: { argb: C.slate7 } };
+                    j2.alignment = { vertical: "middle", horizontal: "center", wrapText: true };
+                    wsJour.getRow(2).height = 40;
+                    ["Date synchro", "Depuis", "Ville", "Superviseur", "Retours validés (+)", "Retours dévalidés (−)", "Feedbacks ajoutés", "Feedbacks modifiés", "Actions / suivi modifiés", "Total changements", "Remarque"].forEach((h, i) => {
+                        const c = wsJour.getCell(3, i + 1);
+                        c.value = h; c.fill = fill(C.slate7); c.font = { bold: true, size: 10, color: { argb: C.white } };
+                        c.alignment = { vertical: "middle", horizontal: "center", wrapText: true }; c.border = border;
+                    });
+                    wsJour.getRow(3).height = 30;
+                    if (allJournal.length === 0) {
+                        wsJour.mergeCells(4, 1, 4, NJ);
+                        const c0 = wsJour.getCell(4, 1);
+                        c0.value = "Aucune synchronisation pour l'instant : le journal se remplit à chaque clic sur « Mettre à jour un XLSX ».";
+                        c0.font = { italic: true, size: 11, color: { argb: C.slate7 } };
+                        c0.alignment = { vertical: "middle", horizontal: "left", indent: 1 };
+                    }
+                    allJournal.forEach((row, i) => {
+                        const rj = 4 + i;
+                        for (let c = 0; c < NJ; c++) {
+                            const cell = wsJour.getCell(rj, c + 1);
+                            const v = row[c];
+                            cell.value = (v === null || v === undefined) ? "" : v;
+                            cell.border = border;
+                            cell.font = { size: 10 };
+                            cell.alignment = { vertical: "middle", horizontal: (c >= 4 && c <= 9) ? "center" : "left", wrapText: true, indent: (c === 2 || c === 10) ? 1 : 0 };
+                        }
+                        const tot = row[9];
+                        if (tot !== "" && tot !== null && tot !== undefined) {
+                            const tc = wsJour.getCell(rj, 10);
+                            tc.fill = fill(Number(tot) === 0 ? "FFFECACA" : "FFBBF7D0");
+                            tc.font = { size: 10, bold: true, color: { argb: Number(tot) === 0 ? "FF991B1B" : "FF166534" } };
+                        }
+                        wsJour.getRow(rj).height = 22;
+                    });
+                }
+
                 // ---------- Onglet Résumé (si plusieurs villes) ----------
                 if (wsSum) {
-                    const sCols = (personal ? 7 : 6) + 5;
+                    const sCols = (personal ? 7 : 6) + 5 + (personal ? 0 : 3);
                     const bc0 = personal ? 7 : 6;   // dernière colonne « de base »
-                    wsSum.columns = [{ width: 26 }, { width: 20 }, { width: 14 }, { width: 22 }, { width: 18 }, { width: 18 }].concat(personal ? [{ width: 18 }] : []).concat([{ width: 16 }, { width: 14 }, { width: 18 }, { width: 14 }, { width: 16 }]);
+                    wsSum.columns = [{ width: 26 }, { width: 20 }, { width: 14 }, { width: 22 }, { width: 18 }, { width: 18 }].concat(personal ? [{ width: 18 }] : []).concat([{ width: 16 }, { width: 14 }, { width: 18 }, { width: 14 }, { width: 16 }]).concat(personal ? [] : [{ width: 24 }, { width: 18 }, { width: 22 }]);
                     wsSum.mergeCells(1, 1, 1, sCols);
                     const t = wsSum.getCell(1, 1);
                     t.value = (personal ? "[PERSONNEL]   " : "") + `RÉSUMÉ PAR VILLE — ${hasDays ? "retours : " + daysLabel : "toutes dates"} (export du ${new Date().toLocaleDateString("fr-FR")})`;
@@ -2944,7 +3126,7 @@
                     t.alignment = { vertical: "middle", horizontal: "left", indent: 1 };
                     wsSum.getRow(1).height = 32;
 
-                    const sh = ["Ville (cliquer pour ouvrir)", "Livreurs avec retours", "Retours", "Montant total (DZD)", "Livreurs à risque", "Livreurs répétition"].concat(personal ? ["Livreurs fraud flotte"] : []).concat(["Retours validés (☑)", "% retours validés", "Feedbacks remplis (livreurs)", "% feedbacks", "Progression équipe"]);
+                    const sh = ["Ville (cliquer pour ouvrir)", "Livreurs avec retours", "Retours", "Montant total (DZD)", "Livreurs à risque", "Livreurs répétition"].concat(personal ? ["Livreurs fraud flotte"] : []).concat(["Retours validés (☑)", "% retours validés", "Feedbacks remplis (livreurs)", "% feedbacks", "Progression équipe"]).concat(personal ? [] : ["Superviseur (à remplir)", "Changements à la dernière synchro", "Dernière activité détectée"]);
                     sh.forEach((h, k) => {
                         const cell = wsSum.getCell(3, k + 1);
                         cell.value = h; cell.fill = fill(C.slate7);
@@ -2960,7 +3142,7 @@
                         rr++;
                         const row = wsSum.getRow(rr);
                         const bg = idx % 2 === 0 ? C.white : C.slate0;
-                        const vals = [s0.city, s0.drivers, s0.orders, s0.amount, s0.risk, s0.repeat].concat(personal ? [s0.fraud] : []).concat([null, null, null, null, null]);
+                        const vals = [s0.city, s0.drivers, s0.orders, s0.amount, s0.risk, s0.repeat].concat(personal ? [s0.fraud] : []).concat([null, null, null, null, null]).concat(personal ? [] : [null, null, null]);
                         vals.forEach((v, k) => {
                             const cell = row.getCell(k + 1);
                             cell.value = v;
@@ -2987,11 +3169,22 @@
                             [cPV, cPF, cG].forEach(cc => { row.getCell(cc).numFmt = "0%"; });
                             row.getCell(cG).font = { size: 10, bold: true, color: { argb: "FF1E293B" } };
                         }
+                        if (!personal) {
+                            const cS = bc0 + 6, cA = bc0 + 7, cL = bc0 + 8;
+                            const ar = activity && !activity.baseline ? activity.rows.get(s0.city) : null;
+                            const sc = row.getCell(cS);
+                            sc.value = supOf(s0.city); sc.fill = fill("FFFFFBEB");
+                            sc.alignment = { vertical: "middle", horizontal: "left", wrapText: true, indent: 1 };
+                            row.getCell(cA).value = ar ? ar.total : "—";
+                            if (ar) row.getCell(cA).fill = fill(ar.total === 0 ? "FFFECACA" : "FFBBF7D0");
+                            const lt = lastActByCity.get(s0.city);
+                            row.getCell(cL).value = lt ? fmtDT(new Date(lt)) : (activity && !activity.baseline ? "Aucune" : "—");
+                        }
                         tot.drivers += s0.drivers; tot.orders += s0.orders; tot.amount += s0.amount; tot.valid += s0.valid; tot.fb += s0.fb;
                         tot.risk += s0.risk; tot.repeat += s0.repeat; tot.fraud += s0.fraud;
                     });
                     rr++;
-                    ["TOTAL", tot.drivers, tot.orders, tot.amount, tot.risk, tot.repeat].concat(personal ? [tot.fraud] : []).concat([null, null, null, null, null]).forEach((v, k) => {
+                    ["TOTAL", tot.drivers, tot.orders, tot.amount, tot.risk, tot.repeat].concat(personal ? [tot.fraud] : []).concat([null, null, null, null, null]).concat(personal ? [] : [null, null, null]).forEach((v, k) => {
                         const cell = wsSum.getCell(rr, k + 1);
                         cell.value = v; cell.fill = fill(C.slate1);
                         cell.font = { bold: true, size: 10, color: { argb: C.dark } };
@@ -3016,11 +3209,15 @@
                             });
                         });
                     }
+                    if (!personal) {
+                        wsSum.getCell(rr, bc0 + 7).value = (activity && !activity.baseline) ? Array.from(activity.rows.values()).reduce((t, x) => t + x.total, 0) : "—";
+                    }
                     rr += 2;
                     const lg = [["Rouge = livreur à risque (> 5 000 DZD ou > 4 retours) ou client répété", C.red100, C.red700]];
                     if (personal) lg.push(["Orange = Fraud (client de la commande retournée = livreur de la flotte)", C.or100, C.or700]);
                     lg.push(["Ambre = client avec plusieurs commandes chez ce livreur", C.amber50, C.amber700]);
                     lg.push(["Progression équipe = moyenne de « % retours validés (☑) » et « % livreurs avec feedback rempli » : se met à jour toute seule quand l'équipe remplit les onglets villes (rouge = pas commencé, vert = terminé)", C.slate1, C.slate7]);
+                    if (!personal) lg.push(["Superviseur : nom à remplir (conservé aux synchros). Changements = retours ☑, feedbacks et actions modifiés depuis la synchro précédente ; historique complet dans l'onglet « Journal d'activité ».", C.slate1, C.slate7]);
                     lg.forEach(([text, bg, fg]) => {
                         wsSum.mergeCells(rr, 1, rr, sCols);
                         const cell = wsSum.getCell(rr, 1);
@@ -3034,6 +3231,17 @@
                 }
 
                 // ---------- Téléchargement ----------
+                if (!personal) {
+                    const wsE = wb.addWorksheet("_etat", { state: "hidden" });
+                    const rowsE = [["type", "ville", "clé", "v1", "v2"], ["M", "", "sync", syncNow.toISOString(), ""]];
+                    cityNames.forEach(city => byCity.get(city).forEach(e => {
+                        const key = mergeEntryKey(e);
+                        rowsE.push(["F", city, key, e.feedback || "", ""]);
+                        if ((e.driver.isSuspicious || e.rep) && !key.startsWith("anon|")) rowsE.push(["A", city, key, e.action || "", e.suivi || "À faire"]);
+                        e.orders.forEach(o => rowsE.push(["O", city, key + "|" + String(o.orderId), o._valid || "☐", ""]));
+                    }));
+                    wsE.addRows(rowsE);
+                }
                 const buf = await wb.xlsx.writeBuffer();
                 const blob = new Blob([buf], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
                 const url = URL.createObjectURL(blob);
